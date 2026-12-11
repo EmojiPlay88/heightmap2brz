@@ -73,6 +73,16 @@ impl HeightmapPNG {
         // return a reference to save on memory
         Ok(HeightmapPNG { maps, rgba_encoded })
     }
+
+    /// Shrink every layer to `size`. HD (RGBA-encoded) maps use nearest
+    /// neighbour so their packed heights stay valid.
+    pub fn resized(self, size: (u32, u32)) -> Self {
+        let nearest = self.rgba_encoded;
+        HeightmapPNG {
+            maps: self.maps.iter().map(|m| resize_image(m, size, nearest)).collect(),
+            rgba_encoded: self.rgba_encoded,
+        }
+    }
 }
 
 // A completely flat heightmap
@@ -137,6 +147,11 @@ impl ColormapPNG {
         ColormapPNG { source }
     }
 
+    /// Shrink the colormap to `size`, averaging colours.
+    pub fn resized(self, size: (u32, u32)) -> Self {
+        ColormapPNG { source: resize_image(&self.source, size, false) }
+    }
+
     /// The decoded image of the colormap.
     ///
     /// The save embeds this image as its preview (`util::save_screenshot`).
@@ -146,9 +161,90 @@ impl ColormapPNG {
     }
 }
 
+/// How the source images are shrunk before any brick is built.
+///
+/// One pixel is one brick column, so the pixel count IS the footprint: at
+/// micro size 1 a 17x17 image is a 17x17 micro build. Shrinking the image is
+/// the only way to make a build smaller than one micro per source pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resize {
+    /// Fit the longest side to this many pixels, keeping the aspect ratio.
+    MaxSide(u32),
+    /// Exactly this many pixels wide and tall, stretching if needed.
+    Exact(u32, u32),
+}
+
+impl Resize {
+    /// Parse `--resize`: `17` (longest side) or `17x17` (exact).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let bad = || format!("--resize expects N or WxH (e.g. 17 or 17x17), got '{s}'");
+        let s = s.trim().to_lowercase();
+        let r = if let Some((w, h)) = s.split_once('x') {
+            Resize::Exact(
+                w.trim().parse().map_err(|_| bad())?,
+                h.trim().parse().map_err(|_| bad())?,
+            )
+        } else {
+            Resize::MaxSide(s.parse().map_err(|_| bad())?)
+        };
+        match r {
+            Resize::MaxSide(0) | Resize::Exact(0, _) | Resize::Exact(_, 0) => {
+                Err("--resize dimensions must be at least 1 pixel".to_string())
+            }
+            r => Ok(r),
+        }
+    }
+
+    /// The pixel size an image of `(w, h)` becomes.
+    pub fn target(&self, (w, h): (u32, u32)) -> (u32, u32) {
+        match *self {
+            Resize::Exact(tw, th) => (tw, th),
+            Resize::MaxSide(n) => {
+                let long = w.max(h).max(1);
+                if long <= n {
+                    // Never enlarge: that adds bricks without adding detail.
+                    (w, h)
+                } else {
+                    let scale = |v: u32| ((v as u64 * n as u64 + long as u64 / 2) / long as u64).max(1) as u32;
+                    (scale(w), scale(h))
+                }
+            }
+        }
+    }
+}
+
+/// Resize one image to `(w, h)`. `nearest` keeps exact pixel values, which an
+/// RGBA-encoded (HD) heightmap needs: blending its bytes would make garbage
+/// heights. Everything else is averaged so detail shrinks smoothly.
+pub fn resize_image(img: &RgbaImage, (w, h): (u32, u32), nearest: bool) -> RgbaImage {
+    if img.dimensions() == (w, h) {
+        return img.clone();
+    }
+    let filter = if nearest {
+        image::imageops::FilterType::Nearest
+    } else {
+        image::imageops::FilterType::Triangle
+    };
+    image::imageops::resize(img, w, h, filter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_parses_and_fits() {
+        assert_eq!(Resize::parse("17").unwrap(), Resize::MaxSide(17));
+        assert_eq!(Resize::parse("17x9").unwrap(), Resize::Exact(17, 9));
+        assert!(Resize::parse("0").is_err());
+        assert!(Resize::parse("ax2").is_err());
+        assert_eq!(Resize::MaxSide(17).target((1024, 512)), (17, 9));
+        assert_eq!(Resize::MaxSide(17).target((512, 1024)), (9, 17));
+        assert_eq!(Resize::MaxSide(17).target((10, 4)), (10, 4));
+        assert_eq!(Resize::Exact(17, 17).target((1024, 512)), (17, 17));
+        let img = RgbaImage::new(100, 50);
+        assert_eq!(resize_image(&img, (17, 9), false).dimensions(), (17, 9));
+    }
 
     /// **A brick has the colour of its colormap pixel.**
     ///

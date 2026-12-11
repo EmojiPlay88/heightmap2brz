@@ -8,6 +8,7 @@ use crate::{
             pick_images, refuse_bad_out_file, save_destination_row, thumb,
         },
     },
+    map::Resize,
     opt::*,
     util::{bricks_to_save, *},
 };
@@ -114,6 +115,12 @@ pub struct HeightmapApp {
     pending_pick: Option<(PickTarget, Promise<Vec<PickedImage>>)>,
     vertical_scale: u32,
     horizontal_size: u16,
+    /// Shrink the source images before building (`--resize`).
+    resize_on: bool,
+    resize_w: u32,
+    resize_h: u32,
+    /// On: fit the longest side to `resize_w`, aspect kept. Off: exact WxH.
+    resize_keep_aspect: bool,
     optimization: OptimizationMode,
     opt_cull: bool,
     /// Which KIND of removal Cull performs. Only the two renderers that
@@ -140,6 +147,10 @@ impl Default for HeightmapApp {
             pending_pick: None,
             vertical_scale: 1,
             horizontal_size: 1,
+            resize_on: false,
+            resize_w: 17,
+            resize_h: 17,
+            resize_keep_aspect: true,
             optimization: OptimizationMode::Quad,
             opt_cull: false,
             opt_stitch: false,
@@ -176,7 +187,21 @@ impl HeightmapApp {
         } else {
             self.heightmaps.first().or(self.colormap.as_ref())
         };
-        img.map(|i| (i.image.width(), i.image.height()))
+        img.map(|i| {
+            let size = (i.image.width(), i.image.height());
+            self.resize().map_or(size, |r| r.target(size))
+        })
+    }
+
+    /// The active resize, or `None` when the Resize toggle is off.
+    fn resize(&self) -> Option<Resize> {
+        if !self.resize_on {
+            None
+        } else if self.resize_keep_aspect {
+            Some(Resize::MaxSide(self.resize_w.max(1)))
+        } else {
+            Some(Resize::Exact(self.resize_w.max(1), self.resize_h.max(1)))
+        }
     }
 
     /// The size that the current selection builds at the current settings.
@@ -293,6 +318,7 @@ impl HeightmapApp {
         let out_file = shared.out_file.clone();
         let is_clipboard = shared.out_clipboard;
         let options = self.options(img_only);
+        let resize = self.resize();
         // the Image2Brick pane renders the image flat, ignoring any
         // heightmaps picked while on the Heightmap pane
         let heightmaps = if img_only {
@@ -342,7 +368,7 @@ impl HeightmapApp {
 
                 info!("Reading image files...");
                 let (heightmap, colormap) =
-                    maps_from_images(&options, &heightmaps, colormap.as_ref())?;
+                    maps_from_images(&options, &heightmaps, colormap.as_ref(), resize)?;
 
                 stopped()?;
                 progress("Generating", 0.10);
@@ -492,6 +518,30 @@ impl HeightmapApp {
                     );
                 });
             }
+
+            t.row_hover(ui, "Resize Image", Some("Shrink the image before building. One pixel is one brick column, so this is how to get a build smaller than one micro per source pixel (e.g. 17 x 17 micros)"), |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        widgets::toggle(ui, &mut self.resize_on, "Resize")
+                            .on_hover_text("Shrink the heightmap and colormap to this many pixels");
+                        ui.add_enabled_ui(self.resize_on, |ui| {
+                            widgets::toggle(ui, &mut self.resize_keep_aspect, "Keep aspect")
+                                .on_hover_text("On: the longest side becomes this many pixels. Off: stretch to exactly W x H");
+                        });
+                    });
+                    ui.add_enabled_ui(self.resize_on, |ui| {
+                        ui.horizontal(|ui| {
+                            if self.resize_keep_aspect {
+                                ui.add(egui::DragValue::new(&mut self.resize_w).range(1..=65535).suffix(" px longest side"));
+                            } else {
+                                ui.add(egui::DragValue::new(&mut self.resize_w).range(1..=65535).suffix(" px W"));
+                                ui.label("x");
+                                ui.add(egui::DragValue::new(&mut self.resize_h).range(1..=65535).suffix(" px H"));
+                            }
+                        });
+                    });
+                });
+            });
 
             t.row_hover(ui, "Estimated Size", Some("The size of the finished build, from the image size and the scales above. Real-world values use one brick unit per inch, thus ten inches per stud"), |ui| {
                 ui.vertical(|ui| match self.footprint(img_only) {

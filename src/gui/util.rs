@@ -453,6 +453,7 @@ pub fn maps_from_images(
     options: &GenOptions,
     heightmaps: &[PickedImage],
     colormap: Option<&PickedImage>,
+    resize: Option<crate::map::Resize>,
 ) -> Result<MapPair, String> {
     let colormap_img = colormap
         .or(heightmaps.first())
@@ -460,12 +461,22 @@ pub fn maps_from_images(
     let colormap = ColormapPNG::from_image((*colormap_img.image).clone());
 
     let heightmap: Box<dyn Heightmap> = if options.img {
-        Box::new(HeightmapFlat::new(colormap.size()).unwrap())
+        let size = colormap.size();
+        Box::new(HeightmapFlat::new(resize.map_or(size, |r| r.target(size))).unwrap())
     } else {
-        Box::new(HeightmapPNG::from_images(
+        let map = HeightmapPNG::from_images(
             heightmaps.iter().map(|p| (*p.image).clone()).collect(),
             options.hdmap,
-        )?)
+        )?;
+        let size = map.size();
+        Box::new(map.resized(resize.map_or(size, |r| r.target(size))))
+    };
+
+    // Shrink the colours to the same grid the heights were shrunk to.
+    let colormap = if resize.is_some() && colormap.size() != heightmap.size() {
+        colormap.resized(heightmap.size())
+    } else {
+        colormap
     };
 
     Ok((heightmap, Box::new(colormap)))

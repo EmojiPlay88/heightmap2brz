@@ -88,6 +88,7 @@ fn cli() -> clap::App<'static, 'static> {
         (@arg colormap: -c --colormap +takes_value "Input colormap image (PNG/JPG)")
         (@arg vertical: -v --vertical +takes_value "Vertical scale multiplier (default 1)")
         (@arg size: -s --size +takes_value "Brick stud size (default 1)")
+        (@arg resize: --resize +takes_value "Shrink the heightmap and colormap before building: N fits the longest side to N pixels (aspect kept, never enlarges), WxH forces an exact size. One pixel is one brick column, so with --micro --size 1, --resize 17x17 makes a 17x17 micro build")
         (@arg cull: --cull "Automatically remove bottom level bricks and fully transparent bricks. The removed pixels become HOLES: --wedge and --rampify treat them as the outside of the build, chamfering and sloping the terrain down toward them")
         (@arg stitch: --stitch "Remove the same pixels --cull does, but keep the ground under them: the edges around a removed region stay square instead of sloping down into it, so --wedge and --rampify shape the surface the way a full render would. Use it to build one map in several passes, a coarse render for the distance beside a fine one up close, each hiding the other's ground. --cull cannot, because it slopes both sides away from where they meet and leaves a gap. Implies removal, so it is used INSTEAD of --cull, not with it")
         (@arg tile: --tile "Render bricks as tiles")
@@ -1575,6 +1576,12 @@ fn run_heightmap(
         );
     }
 
+    let resize = match matches.value_of("resize").map(Resize::parse) {
+        None => None,
+        Some(Ok(r)) => Some(r),
+        Some(Err(e)) => fail(e),
+    };
+
     info!("Reading image files");
 
     // colormap file parsing
@@ -1604,10 +1611,22 @@ fn run_heightmap(
         )
     }) {
         if options.img {
-            Box::new(HeightmapFlat::new(colormap.size()).unwrap())
+            let size = colormap.size();
+            let to = resize.map_or(size, |r| r.target(size));
+            if to != size {
+                info!("Resizing {}x{} -> {}x{} pixels", size.0, size.1, to.0, to.1);
+            }
+            Box::new(HeightmapFlat::new(to).unwrap())
         } else {
             match HeightmapPNG::new(heightmap_files.iter().collect(), options.hdmap) {
-                Ok(map) => Box::new(map),
+                Ok(map) => {
+                    let size = map.size();
+                    let to = resize.map_or(size, |r| r.target(size));
+                    if to != size {
+                        info!("Resizing {}x{} -> {}x{} pixels", size.0, size.1, to.0, to.1);
+                    }
+                    Box::new(map.resized(to))
+                }
                 Err(error) => {
                     fail!("Error reading heightmap: {:?}", error);
                 }
@@ -1615,6 +1634,14 @@ fn run_heightmap(
         }
     } else {
         fail!("Unsupported heightmap format");
+    };
+
+    // `--resize`: shrink the colormap to the pixel size the heightmap was
+    // shrunk to, so heights and colours stay aligned.
+    let colormap = if resize.is_some() && colormap.size() != heightmap.size() {
+        colormap.resized(heightmap.size())
+    } else {
+        colormap
     };
 
     // The size of the render, before it runs. The GUI shows the same values
